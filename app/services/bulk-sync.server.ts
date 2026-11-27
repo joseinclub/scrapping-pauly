@@ -8,6 +8,11 @@ import { SOURCE_MEDIA_FIELDS, sourceMediaLogRow, storeMediaState, syncSourceMedi
 import { completedRowFromResult } from "./bulk-results.server";
 import { resolveCreateHandles } from "./create-handles.server";
 
+// WHY disabled (2026-11-27): following the supplier photos re-added covers with brand logos and
+// replaced photos the merchant had edited. Existing products keep the photos the merchant manages;
+// new products still get the supplier photos on creation.
+const PHOTO_RECONCILIATION_ENABLED = false;
+
 interface ShopifyAdmin {
   graphql: (query: string, options?: any) => Promise<Response>;
 }
@@ -412,14 +417,14 @@ export async function bulkSyncPaulyToShopify(
       existingProducts,
       logIds,
     );
-    images = await syncProductImages(admin, toUpdate);
+    if (PHOTO_RECONCILIATION_ENABLED) images = await syncProductImages(admin, toUpdate);
     const updateResult = await createBulkInventoryUpdateOperation(
       admin,
       toUpdate,
       shopDomain,
       logIds,
       bundledProductIds,
-      images.metafields,
+      images?.metafields ?? [],
     );
     result.updateJobId = updateResult.updateJobId;
     result.orphanDeleteJobId = updateResult.orphanDeleteJobId;
