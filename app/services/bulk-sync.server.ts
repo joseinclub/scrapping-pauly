@@ -600,6 +600,7 @@ async function syncProductImages(
       images: product.images,
       appAlt: product.title,
       ...storeMediaState(shopifyData),
+      status: shopifyData.status,
     })),
   );
 }

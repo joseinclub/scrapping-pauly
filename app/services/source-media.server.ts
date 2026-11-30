@@ -113,6 +113,8 @@ export interface SourceMediaLink {
   mediaId: string | null;
   /** `fileStem` of the media when the app added or linked it; another stem later means a replaced file. */
   stem?: string;
+  /** With `mediaId: null`: when a run first noticed the merchant had deleted or replaced it (ISO 8601). */
+  removedAt?: string;
 }
 
 /** A link to a media the app uploaded and still owns. */
@@ -244,16 +246,19 @@ export function planSourceMedia(
 type SourceMediaPlan = ReturnType<typeof planSourceMedia>;
 
 /** The product's map once its plan is applied, in source order; `added` holds the new media ids by key. */
-function planLinks(source: SourceImage[], plan: SourceMediaPlan, added: Map<string, string>) {
+function planLinks(source: SourceImage[], plan: SourceMediaPlan, added: Map<string, string>, previous: SourceMediaLink[] | null) {
   const kept = new Map(plan.keep.map((link) => [link.key, link]));
   const withheld = new Set(plan.withheld);
+  // WHY removedAt: the evidence of when the merchant's removal was first seen; kept as first written.
+  const removedAt = new Map((previous ?? []).flatMap((link) => (link.mediaId === null && link.removedAt ? [[link.key, link.removedAt]] : [])));
+  const now = new Date().toISOString();
   const seen = new Set<string>();
   return source.flatMap(({ key }): SourceMediaLink[] => {
     if (seen.has(key)) return [];
     seen.add(key);
     const link = kept.get(key);
     if (link) return [link];
-    if (withheld.has(key)) return [{ key, mediaId: null }];
+    if (withheld.has(key)) return [{ key, mediaId: null, removedAt: removedAt.get(key) ?? now }];
     const mediaId = added.get(key);
     return mediaId ? [{ key, mediaId }] : [];
   });
@@ -306,6 +311,8 @@ export interface SourceMediaProduct extends StoreMediaState {
   images: SourceImage[];
   /** The alt the app gives the images it uploads (the product title). */
   appAlt: string;
+  /** Product status; an ACTIVE (published) product's media are never touched. */
+  status?: string | null;
 }
 
 export interface SourceMediaOptions {
@@ -370,7 +377,9 @@ function parseLinks(value: string | null | undefined) {
     if (!Array.isArray(parsed)) return null;
     return parsed.flatMap((link): SourceMediaLink[] => {
       if (typeof link?.key !== "string") return [];
-      if (link.mediaId === null) return [{ key: link.key, mediaId: null }];
+      if (link.mediaId === null) {
+        return [typeof link.removedAt === "string" ? { key: link.key, mediaId: null, removedAt: link.removedAt } : { key: link.key, mediaId: null }];
+      }
       if (typeof link.mediaId !== "string") return [];
       return [typeof link.stem === "string" ? { key: link.key, mediaId: link.mediaId, stem: link.stem } : { key: link.key, mediaId: link.mediaId }];
     });
@@ -383,7 +392,9 @@ function sameLinks(a: SourceMediaLink[] | null, b: SourceMediaLink[]) {
   return (
     a !== null &&
     a.length === b.length &&
-    a.every((link, i) => link.key === b[i].key && link.mediaId === b[i].mediaId && link.stem === b[i].stem)
+    a.every(
+      (link, i) => link.key === b[i].key && link.mediaId === b[i].mediaId && link.stem === b[i].stem && link.removedAt === b[i].removedAt,
+    )
   );
 }
 
@@ -512,7 +523,7 @@ async function applyPlan(admin: ShopifyAdmin, product: SourceMediaProduct, plan:
       ids = ids.filter((id) => !plan.remove.includes(id));
     }
 
-    const order = planLinks(product.images, plan, added).flatMap(({ mediaId }) => (mediaId ? [mediaId] : []));
+    const order = planLinks(product.images, plan, added, product.links).flatMap(({ mediaId }) => (mediaId ? [mediaId] : []));
     const moves = sourceOrderMoves(ids, order);
     if (moves.length > 0) {
       await reorderMedia(admin, product.productId, moves);
@@ -526,7 +537,7 @@ async function applyPlan(admin: ShopifyAdmin, product: SourceMediaProduct, plan:
   // WHY the links of images still to delete stay until their delete succeeds: out of the map, an
   // image the app uploaded would pass for the merchant's and never be deleted.
   const toDelete = removed ? [] : (product.links ?? []).filter(({ mediaId }) => mediaId !== null && plan.remove.includes(mediaId));
-  const links = [...planLinks(product.images, plan, added), ...toDelete];
+  const links = [...planLinks(product.images, plan, added, product.links), ...toDelete];
   return { links, mediaChanged: added.size > 0 || removed, reordered, writes, error };
 }
 
@@ -553,6 +564,8 @@ export async function syncSourceMedia(admin: ShopifyAdmin, products: SourceMedia
     released: 0,
     /** Source images not added because the merchant deleted or replaced them. */
     skippedRemoved: 0,
+    /** ACTIVE products: their photos are the merchant's to curate, so they are left as they are. */
+    frozen: 0,
     deferred: 0,
     waiting: 0,
     failed: 0,
@@ -572,6 +585,13 @@ export async function syncSourceMedia(admin: ShopifyAdmin, products: SourceMedia
 
   const pending: Array<{ product: SourceMediaProduct; plan: SourceMediaPlan; currentIds: string[] }> = [];
   for (const product of products) {
+    // WHY: once published, the merchant curates the photos by hand (supplier covers removed,
+    // edited shots); the owner's rule (José, 2026-11-30) is that the sync never touches them then.
+    // Prices and inventory keep syncing elsewhere; only drafts follow the supplier's photos.
+    if (product.status === "ACTIVE") {
+      summary.frozen++;
+      continue;
+    }
     if (product.images.length === 0) {
       summary.noSourceImages++;
       continue;
@@ -593,7 +613,7 @@ export async function syncSourceMedia(admin: ShopifyAdmin, products: SourceMedia
       sourceOrderMoves(currentIds, plan.keep.map(({ mediaId }) => mediaId)).length > 0;
 
     if (!changesMedia) {
-      const links = planLinks(product.images, plan, new Map());
+      const links = planLinks(product.images, plan, new Map(), product.links);
       if (sameLinks(product.links, links)) {
         summary.unchanged++;
       } else {
@@ -654,7 +674,7 @@ export function sourceMediaLogRow(summary: Awaited<ReturnType<typeof syncSourceM
   const counts =
     `changed ${summary.changed} (+${summary.added} -${summary.removed}, ${summary.reordered} reordered), ` +
     `linked ${summary.linked}, unchanged ${summary.unchanged}, deferred ${summary.deferred}, ` +
-    `released ${summary.released}, not re-added ${summary.skippedRemoved}, ` +
+    `released ${summary.released}, not re-added ${summary.skippedRemoved}, active left as is ${summary.frozen}, ` +
     `waiting for processing ${summary.waiting}, no source images ${summary.noSourceImages}, failed ${summary.failed}`;
   const done = summary.changed + summary.linked;
   const status: "completed" | "partial" | "failed" = summary.failed === 0 ? "completed" : done > 0 ? "partial" : "failed";
