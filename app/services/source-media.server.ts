@@ -9,9 +9,9 @@
  * `ps:<image id>`), and the app-owned product metafield `$app:source_media` (json) records, in
  * source order, which store media holds which key: `[{ key, mediaId, stem }]`. `stem` is the
  * media's file name (`fileStem`) when the app first saw it; `mediaId: null` marks a source image
- * the merchant deleted or replaced. A media is the app's only while the map links it; it is
- * deleted only when its key leaves the source. A product whose source lists no image is not
- * touched.
+ * the merchant deleted or replaced, or, with `excluded`, one never imported (see Branded below).
+ * A media is the app's only while the map links it; it is deleted only when its key leaves the
+ * source or its source image is branded. A product whose source lists no image is not touched.
  *
  * WHY nothing is deleted by alt, by file name or as "unmatched" (incident 2026-11-26): the
  * merchant's photos also carry the product title as alt, and a merchant may re-upload an edited
@@ -27,7 +27,16 @@
  * No map yet (never reconciled): a source image is linked to a store image with its file name
  * (Shopify keeps the uploaded file's name, adding `_<uuid>` when it is taken) only when that image
  * was created within 2 minutes of the product, i.e. uploaded by the app with the product. Every
- * other image is the merchant's. Source images not linked are added; nothing is deleted.
+ * other image is the merchant's. Source images not linked are added; nothing is deleted but the
+ * linked images whose source image is branded.
+ *
+ * Branded source images (the caller flags `branded` the supplier photos carrying its logo, banner
+ * or frame) are never added. A media of the app's (linked in the map, or linked on bootstrap)
+ * whose source image is branded is deleted; either way the key is recorded with `mediaId: null`
+ * and `excluded: "branded"`. WHY excluded for good, even once the flag disappears: the flags come
+ * from heuristics, and a key that flipped near their threshold would be added and deleted run after
+ * run; a merchant who wants that photo uploads it by hand, and it is the merchant's. A key the
+ * merchant removed keeps that record (and `removedAt`), flagged or not.
  *
  * Waiting: while an image outside the map is still being uploaded or processed it has no URL yet,
  * so it can be neither linked nor told apart from a merchant upload; the product is left untouched
@@ -93,6 +102,8 @@ export const SOURCE_MEDIA_FIELDS = `
 export interface SourceImage {
   key: string;
   url: string;
+  /** Carries the supplier's brand (logo, banner, frame): never added to the store. */
+  branded?: boolean;
 }
 
 export interface StoreMedia {
@@ -115,6 +126,8 @@ export interface SourceMediaLink {
   stem?: string;
   /** With `mediaId: null`: when a run first noticed the merchant had deleted or replaced it (ISO 8601). */
   removedAt?: string;
+  /** With `mediaId: null`: the source image carries the supplier's brand and is never imported. */
+  excluded?: "branded";
 }
 
 /** A link to a media the app uploaded and still owns. */
@@ -163,11 +176,12 @@ function createdWithProduct(item: StoreMedia, productCreatedAt: string | null | 
 
 /**
  * What one product needs: `keep` (the app's images that stay, in source order), `add` (in source
- * order), `remove` (the app's images whose source image is gone, in store order) and `withheld`
- * (source keys the merchant deleted or replaced: kept in the map, never added); `released` names
- * the keys withheld for the first time. `waiting` when an image outside the map is still being
- * processed and nothing should be done yet. `links` is the product's map, or null when it has
- * never been reconciled.
+ * order), `remove` (the app's images whose source image is gone or branded, in store order, with
+ * their links in `dropped`), `withheld` (source keys the merchant deleted or replaced: kept in the
+ * map, never added) and `excluded` (source keys branded: kept in the map, never added); `released`
+ * names the keys withheld for the first time. `waiting` when an image outside the map is still
+ * being processed and nothing should be done yet. `links` is the product's map, or null when it
+ * has never been reconciled.
  */
 export function planSourceMedia(
   source: SourceImage[],
@@ -183,11 +197,16 @@ export function planSourceMedia(
   const ownedIds = new Set<string>();
   const withheldKeys = new Set<string>();
   const releasedKeys = new Set<string>();
+  const excludedKeys = new Set<string>();
   const mappedKeys = new Set<string>();
   for (const link of links ?? []) {
     if (mappedKeys.has(link.key) || (link.mediaId !== null && ownedIds.has(link.mediaId))) continue;
     mappedKeys.add(link.key);
 
+    if (link.mediaId === null && link.excluded === "branded") {
+      excludedKeys.add(link.key);
+      continue;
+    }
     const item = link.mediaId === null ? undefined : imageById.get(link.mediaId);
     const stem = item?.url ? fileStem(item.url) : undefined;
     if (!item || (link.stem && stem && stem !== link.stem)) {
@@ -202,7 +221,16 @@ export function planSourceMedia(
 
   // A FAILED image never gets a URL, so it is not waited for.
   if (images.some((item) => !item.url && item.status !== "FAILED" && !ownedIds.has(item.id))) {
-    return { keep: [] as OwnedLink[], add: [] as SourceImage[], remove: [] as string[], withheld: [] as string[], released: [] as string[], waiting: true };
+    return {
+      keep: [] as OwnedLink[],
+      add: [] as SourceImage[],
+      remove: [] as string[],
+      dropped: [] as OwnedLink[],
+      withheld: [] as string[],
+      released: [] as string[],
+      excluded: [] as string[],
+      waiting: true,
+    };
   }
 
   const adoptable =
@@ -214,33 +242,43 @@ export function planSourceMedia(
   const keep: OwnedLink[] = [];
   const add: SourceImage[] = [];
   const withheld: string[] = [];
+  const excluded: string[] = [];
+  const dropped = [...owned.values()].filter(({ key }) => !sourceKeys.has(key));
   for (const image of source) {
     if (seenKeys.has(image.key)) continue;
     seenKeys.add(image.key);
 
-    const linked = owned.get(image.key);
-    if (linked) {
-      keep.push(linked);
-      continue;
-    }
     if (withheldKeys.has(image.key)) {
       withheld.push(image.key);
       continue;
     }
-    const found = findByFileName(image.url, adoptable.filter(({ id }) => !used.has(id)));
-    if (found) {
-      used.add(found.id);
-      keep.push({ key: image.key, mediaId: found.id, stem: fileStem(found.url) });
+    if (excludedKeys.has(image.key)) {
+      excluded.push(image.key);
+      continue;
+    }
+    let linked = owned.get(image.key);
+    if (!linked) {
+      const found = findByFileName(image.url, adoptable.filter(({ id }) => !used.has(id)));
+      if (found) {
+        used.add(found.id);
+        linked = { key: image.key, mediaId: found.id, stem: fileStem(found.url) };
+      }
+    }
+    if (image.branded) {
+      if (linked) dropped.push(linked);
+      excluded.push(image.key);
+    } else if (linked) {
+      keep.push(linked);
     } else {
       add.push(image);
     }
   }
 
-  const gone = new Set([...owned.values()].filter(({ key }) => !sourceKeys.has(key)).map(({ mediaId }) => mediaId));
-  const remove = images.filter(({ id }) => gone.has(id)).map(({ id }) => id);
+  const droppedIds = new Set(dropped.map(({ mediaId }) => mediaId));
+  const remove = images.filter(({ id }) => droppedIds.has(id)).map(({ id }) => id);
   const released = withheld.filter((key) => releasedKeys.has(key));
 
-  return { keep, add, remove, withheld, released, waiting: false };
+  return { keep, add, remove, dropped, withheld, released, excluded, waiting: false };
 }
 
 type SourceMediaPlan = ReturnType<typeof planSourceMedia>;
@@ -249,6 +287,7 @@ type SourceMediaPlan = ReturnType<typeof planSourceMedia>;
 function planLinks(source: SourceImage[], plan: SourceMediaPlan, added: Map<string, string>, previous: SourceMediaLink[] | null) {
   const kept = new Map(plan.keep.map((link) => [link.key, link]));
   const withheld = new Set(plan.withheld);
+  const excluded = new Set(plan.excluded);
   // WHY removedAt: the evidence of when the merchant's removal was first seen; kept as first written.
   const removedAt = new Map((previous ?? []).flatMap((link) => (link.mediaId === null && link.removedAt ? [[link.key, link.removedAt]] : [])));
   const now = new Date().toISOString();
@@ -259,6 +298,7 @@ function planLinks(source: SourceImage[], plan: SourceMediaPlan, added: Map<stri
     const link = kept.get(key);
     if (link) return [link];
     if (withheld.has(key)) return [{ key, mediaId: null, removedAt: removedAt.get(key) ?? now }];
+    if (excluded.has(key)) return [{ key, mediaId: null, excluded: "branded" }];
     const mediaId = added.get(key);
     return mediaId ? [{ key, mediaId }] : [];
   });
@@ -378,6 +418,7 @@ function parseLinks(value: string | null | undefined) {
     return parsed.flatMap((link): SourceMediaLink[] => {
       if (typeof link?.key !== "string") return [];
       if (link.mediaId === null) {
+        if (link.excluded === "branded") return [{ key: link.key, mediaId: null, excluded: "branded" }];
         return [typeof link.removedAt === "string" ? { key: link.key, mediaId: null, removedAt: link.removedAt } : { key: link.key, mediaId: null }];
       }
       if (typeof link.mediaId !== "string") return [];
@@ -393,7 +434,12 @@ function sameLinks(a: SourceMediaLink[] | null, b: SourceMediaLink[]) {
     a !== null &&
     a.length === b.length &&
     a.every(
-      (link, i) => link.key === b[i].key && link.mediaId === b[i].mediaId && link.stem === b[i].stem && link.removedAt === b[i].removedAt,
+      (link, i) =>
+        link.key === b[i].key &&
+        link.mediaId === b[i].mediaId &&
+        link.stem === b[i].stem &&
+        link.removedAt === b[i].removedAt &&
+        link.excluded === b[i].excluded,
     )
   );
 }
@@ -534,10 +580,12 @@ async function applyPlan(admin: ShopifyAdmin, product: SourceMediaProduct, plan:
     error = caught;
   }
 
-  // WHY the links of images still to delete stay until their delete succeeds: out of the map, an
-  // image the app uploaded would pass for the merchant's and never be deleted.
-  const toDelete = removed ? [] : (product.links ?? []).filter(({ mediaId }) => mediaId !== null && plan.remove.includes(mediaId));
-  const links = [...planLinks(product.images, plan, added, product.links), ...toDelete];
+  // WHY the links of images still to delete stay until their delete succeeds (in place of a
+  // branded key's exclusion): out of the map, an image the app uploaded would pass for the
+  // merchant's and never be deleted.
+  const toDelete = removed ? [] : plan.dropped;
+  const pendingKeys = new Set(toDelete.map(({ key }) => key));
+  const links = [...planLinks(product.images, plan, added, product.links).filter(({ key }) => !pendingKeys.has(key)), ...toDelete];
   return { links, mediaChanged: added.size > 0 || removed, reordered, writes, error };
 }
 
@@ -564,6 +612,8 @@ export async function syncSourceMedia(admin: ShopifyAdmin, products: SourceMedia
     released: 0,
     /** Source images not added because the merchant deleted or replaced them. */
     skippedRemoved: 0,
+    /** Source images not added (and the app's copy deleted) because they carry the supplier's brand. */
+    excludedBranded: 0,
     /** ACTIVE products: their photos are the merchant's to curate, so they are left as they are. */
     frozen: 0,
     deferred: 0,
@@ -581,6 +631,7 @@ export async function syncSourceMedia(admin: ShopifyAdmin, products: SourceMedia
   const countWithheld = (plan: SourceMediaPlan) => {
     summary.released += plan.released.length;
     summary.skippedRemoved += plan.withheld.length;
+    summary.excludedBranded += plan.excluded.length;
   };
 
   const pending: Array<{ product: SourceMediaProduct; plan: SourceMediaPlan; currentIds: string[] }> = [];
@@ -674,7 +725,8 @@ export function sourceMediaLogRow(summary: Awaited<ReturnType<typeof syncSourceM
   const counts =
     `changed ${summary.changed} (+${summary.added} -${summary.removed}, ${summary.reordered} reordered), ` +
     `linked ${summary.linked}, unchanged ${summary.unchanged}, deferred ${summary.deferred}, ` +
-    `released ${summary.released}, not re-added ${summary.skippedRemoved}, active left as is ${summary.frozen}, ` +
+    `released ${summary.released}, not re-added ${summary.skippedRemoved}, branded not imported ${summary.excludedBranded}, ` +
+    `active left as is ${summary.frozen}, ` +
     `waiting for processing ${summary.waiting}, no source images ${summary.noSourceImages}, failed ${summary.failed}`;
   const done = summary.changed + summary.linked;
   const status: "completed" | "partial" | "failed" = summary.failed === 0 ? "completed" : done > 0 ? "partial" : "failed";
