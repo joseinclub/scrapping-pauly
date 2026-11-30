@@ -141,11 +141,15 @@ export function fileStem(url: string) {
   return dot > 0 ? name.slice(0, dot) : name;
 }
 
+// WHY the suffix is dropped on both sides: a supplier file served by Shopify already ends in
+// `_<uuid>`, and when the app uploads it Shopify replaces that suffix with a new one (seen live on
+// TML, 2026-11-30); comparing only the store side never matched and duplicated every photo.
 function findByFileName(url: string, candidates: ImageWithUrl[]) {
   const stem = fileStem(url);
   const stems = candidates.map((media) => fileStem(media.url));
   const exact = stems.findIndex((s) => s === stem);
-  const index = exact !== -1 ? exact : stems.findIndex((s) => s.replace(UUID_SUFFIX, "") === stem);
+  const base = stem.replace(UUID_SUFFIX, "");
+  const index = exact !== -1 ? exact : stems.findIndex((s) => s.replace(UUID_SUFFIX, "") === base);
   return index === -1 ? undefined : candidates[index];
 }
 
