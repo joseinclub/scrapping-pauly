@@ -1066,7 +1066,9 @@ async function createBulkInventoryUpdateOperation(
         // sending them on every run deleted and re-uploaded every image each hour and wiped the
         // photos the merchant added. Existing products' photos are reconciled one by one by
         // syncProductImages instead.
-        ...(shouldReactivate ? { status: "ACTIVE" } : {}),
+        // WHY DRAFT: a product coming back from ARCHIVED (back in stock at the supplier) is reviewed by
+        // the merchant before it is sold again, as in the other integrations; it was set ACTIVE here.
+        ...(shouldReactivate ? { status: "DRAFT" } : {}),
       },
     });
   });
