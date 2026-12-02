@@ -8,6 +8,11 @@ import { SOURCE_MEDIA_FIELDS, sourceMediaLogRow, storeMediaState, syncSourceMedi
 import { completedRowFromResult } from "./bulk-results.server";
 import { resolveCreateHandles } from "./create-handles.server";
 
+// WHY disabled (2026-11-27): following the supplier photos re-added covers with brand logos and
+// replaced photos the merchant had edited. Existing products keep the photos the merchant manages;
+// new products still get the supplier photos on creation.
+const PHOTO_RECONCILIATION_ENABLED = false;
+
 interface ShopifyAdmin {
   graphql: (query: string, options?: any) => Promise<Response>;
 }
@@ -412,14 +417,14 @@ export async function bulkSyncPaulyToShopify(
       existingProducts,
       logIds,
     );
-    images = await syncProductImages(admin, toUpdate);
+    if (PHOTO_RECONCILIATION_ENABLED) images = await syncProductImages(admin, toUpdate);
     const updateResult = await createBulkInventoryUpdateOperation(
       admin,
       toUpdate,
       shopDomain,
       logIds,
       bundledProductIds,
-      images.metafields,
+      images?.metafields ?? [],
     );
     result.updateJobId = updateResult.updateJobId;
     result.orphanDeleteJobId = updateResult.orphanDeleteJobId;
@@ -595,6 +600,7 @@ async function syncProductImages(
       images: product.images,
       appAlt: product.title,
       ...storeMediaState(shopifyData),
+      status: shopifyData.status,
     })),
   );
 }
@@ -1061,7 +1067,9 @@ async function createBulkInventoryUpdateOperation(
         // sending them on every run deleted and re-uploaded every image each hour and wiped the
         // photos the merchant added. Existing products' photos are reconciled one by one by
         // syncProductImages instead.
-        ...(shouldReactivate ? { status: "ACTIVE" } : {}),
+        // WHY DRAFT: a product coming back from ARCHIVED (back in stock at the supplier) is reviewed by
+        // the merchant before it is sold again, as in the other integrations; it was set ACTIVE here.
+        ...(shouldReactivate ? { status: "DRAFT" } : {}),
       },
     });
   });
