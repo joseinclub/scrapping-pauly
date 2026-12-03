@@ -8,10 +8,11 @@ import { SOURCE_MEDIA_FIELDS, sourceMediaLogRow, storeMediaState, syncSourceMedi
 import { completedRowFromResult } from "./bulk-results.server";
 import { resolveCreateHandles } from "./create-handles.server";
 
-// WHY disabled (2026-11-27): following the supplier photos re-added covers with brand logos and
-// replaced photos the merchant had edited. Existing products keep the photos the merchant manages;
-// new products still get the supplier photos on creation.
-const PHOTO_RECONCILIATION_ENABLED = false;
+// WHY on again (2026-12-03): the reconciliation now deletes only media the app uploaded and
+// recorded, never the merchant's; leaves ACTIVE products as they are; never brings back a photo
+// the merchant removed; and leaves branded supplier photos out. It was off from 2026-11-27, after
+// the first version deleted merchant photos and re-added branded covers.
+const PHOTO_RECONCILIATION_ENABLED = true;
 
 interface ShopifyAdmin {
   graphql: (query: string, options?: any) => Promise<Response>;
